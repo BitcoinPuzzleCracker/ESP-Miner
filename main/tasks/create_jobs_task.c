@@ -22,18 +22,16 @@ static const char *TAG = "create_jobs_task";
 /* ================================================================== *
  *  EXTRANONCE TEST MODUS
  *
+ *  0 = normaal : standaard mining (version rolling AAN, ASIC-config interval)
  *  1 = test    : version rolling UIT, vaste 1 s interval, loop oneindig
- *  0 = normaal : standaard mining (version rolling aan)
  *
- *  Patroon per ronde (25 stappen, ~25 s):
- *    4 cijfers rechts  ->  4 cijfers links   (zelfde waarde)
- *    5 cijfers rechts  ->  5 cijfers links   (zelfde waarde)
- *    ...
- *    15 cijfers rechts -> 15 cijfers links  (zelfde waarde)
- *    16 cijfers (volle 64-bit)
- *  -> daarna automatisch HERSTART met nieuwe random waarden
+ *  In NORMALE modus (0):
+ *    - Version rolling actief (pool mask)
+ *    - Job interval = ASIC-config (~30 s)
+ *    - Extranonce rolt alleen bij nieuwe pool-job
+ *    - Maximale hashrate
  * ================================================================== */
-#define EN_TEST_MODE              1
+#define EN_TEST_MODE              0
 #define EN_TEST_INTERVAL_MS       1000
 
 #define EN_TEST_DIGITS_MIN         4
@@ -83,7 +81,6 @@ static void en_test_advance(en_test_state_t *t)
 {
     if (!t->initialized || t->exhausted) return;
 
-    /* 1) rechts -> links: zelfde base, hoge bits */
     if (!t->left_aligned) {
         if (t->digit_count >= 16) {
             t->samples_done++;
@@ -92,14 +89,13 @@ static void en_test_advance(en_test_state_t *t)
                 return;
             }
             t->samples_done = 0;
-            t->exhausted = true;   /* klaar, blijf op 16 */
+            t->exhausted = true;
             return;
         }
         t->left_aligned = true;
         return;
     }
 
-    /* 2) links -> volgende sample of volgende cijfer-lengte */
     t->samples_done++;
     t->left_aligned = false;
 
@@ -180,7 +176,6 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     en_test_advance(&sched->en_test);
 
     if (sched->en_test.exhausted) {
-        /* LOOP: ronde klaar -> meteen opnieuw beginnen */
         ESP_LOGI(TAG, "EN test: ronde %u klaar -> HERSTART vanaf 4",
                  (unsigned)sched->en_test.round);
         sched->en_test.round++;
@@ -225,7 +220,7 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ============== BUILD MARKER — ONMISKENBAAR ============== */
+    /* ============== BUILD MARKER ============== */
     ESP_LOGE(TAG, "");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "#                                             #");
@@ -234,11 +229,10 @@ void create_jobs_task(void *pvParameters)
     ESP_LOGE(TAG, "#   Build: %s %s", __DATE__, __TIME__);
     ESP_LOGE(TAG, "#   EN_TEST_MODE          = %d", EN_TEST_MODE);
     ESP_LOGE(TAG, "#   EN_TEST_INTERVAL_MS   = %d", EN_TEST_INTERVAL_MS);
-    ESP_LOGE(TAG, "#   LOOP-FIX              = ACTIEF");
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "");
-    /* ========================================================= */
+    /* ========================================== */
 
     job_scheduler_state_t sched = { .need_build = true };
 
@@ -265,7 +259,8 @@ void create_jobs_task(void *pvParameters)
         int job_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, active_mask);
 #endif
 
-        /* Diagnostiek elke 5 s — bewijst dat loop draait op 1 s */
+        /* Diagnostiek elke 5 s — alleen in test-modus */
+#if EN_TEST_MODE
         uint64_t diag_now = esp_timer_get_time();
         if (diag_now - last_diag_us > 5000000ULL) {
             last_diag_us = diag_now;
@@ -276,6 +271,7 @@ void create_jobs_task(void *pvParameters)
                      (unsigned)sched.en_test.round,
                      (int)sched.exhausted);
         }
+#endif
 
         uint64_t wait_start_us = esp_timer_get_time();
         TickType_t wait_ticks = compute_wait_ticks(GLOBAL_STATE, &sched, job_interval_ms, wait_start_us);
@@ -314,8 +310,6 @@ void create_jobs_task(void *pvParameters)
             sched.sw_versions_rolled = 0;
 
 #if EN_TEST_MODE
-            /* Alleen bij clean_jobs resetten — anders loopt de 25-stappen
-             * sequentie gewoon door op de 1 s timer, ongeacht pool-notify. */
             if (new_work->clean_jobs || !sched.en_test.initialized) {
                 sched.en_test.round++;
                 en_test_reset(&sched.en_test);
