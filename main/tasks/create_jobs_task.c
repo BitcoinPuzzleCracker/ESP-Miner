@@ -1,9 +1,12 @@
 #include <sys/time.h>
 #include <limits.h>
 #include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "global_state.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "mining.h"
 #include "miner_job.h"
 #include "string.h"
@@ -31,6 +34,67 @@ typedef struct {
     bool need_build;
     bool exhausted;
 } job_scheduler_state_t;
+
+// Genereert stap voor stap (4, 5, 6, 7, ... -> max_hex_digits) een willekeurige
+// extranonce2 met exact `current_digits` hex-cijfers:
+// 1) eerst rechts uitgelijnd (bijv. 0000000000003951)
+// 2) direct daarna dezelfde waarde links uitgelijnd (bijv. 3951000000000000)
+// Daarna gaat `current_digits` met 1 omhoog tot `max_hex_digits` en herhaalt de cyclus.
+static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
+{
+    int max_hex_digits = extranonce_2_len * 2;
+    if (max_hex_digits > 16) {
+        max_hex_digits = 16;
+    }
+    if (max_hex_digits < 1) {
+        return 0;
+    }
+
+    const int start_digits = (max_hex_digits >= 4) ? 4 : 1;
+
+    static int current_digits = 4;
+    static uint64_t current_rand_val = 0;
+    static bool send_shifted_left = false;
+
+    if (current_digits > max_hex_digits || current_digits < start_digits) {
+        current_digits = start_digits;
+        send_shifted_left = false;
+    }
+
+    if (!send_shifted_left) {
+        uint64_t r = ((uint64_t) esp_random() << 32) | (uint64_t) esp_random();
+
+        if (current_digits == 16) {
+            current_rand_val = r;
+        } else {
+            uint64_t min_val = (current_digits == 1) ? 0ULL : (1ULL << ((current_digits - 1) * 4));
+            uint64_t span = (1ULL << (current_digits * 4)) - min_val;
+            current_rand_val = min_val + (r % span);
+        }
+
+        // Als current_digits gelijk is aan max_hex_digits (bijv. 16), is links en rechts gelijk;
+        // sla dan de dubbele verschoven stap over en ga direct door naar de volgende cyclus.
+        if (current_digits == max_hex_digits) {
+            current_digits = start_digits;
+            send_shifted_left = false;
+        } else {
+            send_shifted_left = true;
+        }
+
+        return current_rand_val;
+    } else {
+        int shift_bits = (max_hex_digits - current_digits) * 4;
+        uint64_t shifted_val = current_rand_val << shift_bits;
+
+        send_shifted_left = false;
+        current_digits++;
+        if (current_digits > max_hex_digits) {
+            current_digits = start_digits;
+        }
+
+        return shifted_val;
+    }
+}
 
 static void send_asic_job(GlobalState *GLOBAL_STATE, const miner_job_t *miner_job,
                           const asic_job_t *job)
@@ -82,6 +146,7 @@ static TickType_t compute_wait_ticks(const GlobalState *GLOBAL_STATE,
 static void advance_work_cursor(job_scheduler_state_t *sched,
                                 uint32_t hw_version_mask,
                                 uint8_t packet_midstates,
+                                int extranonce_2_len,
                                 bool built)
 {
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
@@ -104,7 +169,7 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     }
 
     if (miner_job_is_rollable(sched->current_work)) {
-        sched->extranonce_2++;
+        sched->extranonce_2 = get_next_custom_extranonce2(extranonce_2_len);
         sched->need_build = true;
     } else if (built) {
         sched->exhausted = true;
@@ -144,6 +209,11 @@ void create_jobs_task(void *pvParameters)
             sched.last_send_time_us = 0;
         }
 
+        int enonce2_len = (int)GLOBAL_STATE->extranonce_2_len;
+        if (enonce2_len < 1) {
+            enonce2_len = 8;
+        }
+
         if (notified == pdTRUE) {
             if (slot_notify == CREATE_JOBS_NOTIFY_CLEAR_WORK) {
                 ESP_LOGI(TAG, "Work Cleared");
@@ -171,7 +241,7 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_sent = false;
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
-            sched.extranonce_2 = 0;
+            sched.extranonce_2 = get_next_custom_extranonce2(enonce2_len);
             sched.need_build = true;
             sched.exhausted = false;
 
@@ -237,6 +307,7 @@ void create_jobs_task(void *pvParameters)
             advance_work_cursor(&sched,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.hw_version_mask,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.packet_midstates,
+                                enonce2_len,
                                 built);
         }
     }
