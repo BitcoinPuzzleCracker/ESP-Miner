@@ -19,7 +19,11 @@ static const char *TAG = "create_jobs_task";
 
 #define MIN_JOB_RUNTIME_MS 1000
 
-/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ *
+ *  EXTRANONCE TEST MODE
+ *  1 = test    (version rolling UIT, vaste 1 s interval, loop)
+ *  0 = normaal (ongewijzigd gedrag)
+ * ------------------------------------------------------------------ */
 #define EN_TEST_MODE              1
 #define EN_TEST_INTERVAL_MS       1000
 
@@ -34,6 +38,7 @@ typedef struct {
     uint16_t samples_done;
     bool     initialized;
     bool     exhausted;
+    uint32_t round;              /* nieuw: ronde-teller voor logging */
 } en_test_state_t;
 
 static uint64_t en_test_gen_random(uint8_t digits)
@@ -63,12 +68,14 @@ static void en_test_reset(en_test_state_t *t)
     t->samples_done = 0;
     t->initialized  = true;
     t->exhausted    = false;
+    /* round laten staan: wordt opgehoogd bij herstart */
 }
 
 static void en_test_advance(en_test_state_t *t)
 {
     if (!t->initialized || t->exhausted) return;
 
+    /* 1) rechts -> links: zelfde base, hoge bits */
     if (!t->left_aligned) {
         if (t->digit_count >= 16) {
             t->samples_done++;
@@ -86,6 +93,7 @@ static void en_test_advance(en_test_state_t *t)
         return;
     }
 
+    /* 2) links -> volgende sample of volgende cijfer-lengte */
     t->samples_done++;
     t->left_aligned = false;
 
@@ -96,6 +104,7 @@ static void en_test_advance(en_test_state_t *t)
 
     t->samples_done = 0;
     t->digit_count++;
+
     if (t->digit_count > EN_TEST_DIGITS_MAX) { t->exhausted = true; return; }
     t->base_value = en_test_gen_random(t->digit_count);
 }
@@ -171,16 +180,19 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
 
     if (!built) return;
 
-    /* In TEST_MODE negeren we miner_job_is_rollable volledig.
-     * Reden: die functie checkt op version-rolling mogelijkheden, maar
-     * we hebben version rolling juist UITgezet. Resultaat was dat
-     * exhausted=true werd gezet na 1 stap en de loop dan 30 s bleef
-     * wachten op een nieuwe pool-job.
-     */
     en_test_advance(&sched->en_test);
+
     if (sched->en_test.exhausted) {
-        sched->exhausted = true;
-        ESP_LOGI(TAG, "EN test: KLAAR (alle stappen 4..16 doorlopen)");
+        /* LOOP-FIX: ronde klaar -> meteen opnieuw beginnen.
+         * Zo loopt de volledige 4R->4L->...->16 sequentie elke ~25 s
+         * door, ongeacht of de pool een nieuwe block stuurt.
+         */
+        sched->en_test.round++;
+        ESP_LOGI(TAG, "EN test: ronde %u klaar -> HERSTART vanaf 4",
+                 (unsigned)sched->en_test.round);
+        en_test_reset(&sched->en_test);
+        sched->extranonce_2 = en_test_current(&sched->en_test);
+        sched->need_build   = true;
     } else {
         sched->extranonce_2 = en_test_current(&sched->en_test);
         sched->need_build   = true;
@@ -222,8 +234,11 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
+    /* ================================================================
+     *  BUILD-MARKER — deze MOET je in de log zien na flashen
+     * ================================================================ */
     ESP_LOGE(TAG, "#################################");
-    ESP_LOGE(TAG, "### BUILD CHECK v5 - TEST MODE ###");
+    ESP_LOGE(TAG, "### BUILD CHECK v6 - LOOP MODE ##");
     ESP_LOGE(TAG, "### EN_TEST_MODE = %d         ###", EN_TEST_MODE);
     ESP_LOGE(TAG, "### INTERVAL     = %d ms     ###", EN_TEST_INTERVAL_MS);
     ESP_LOGE(TAG, "#################################");
@@ -235,7 +250,7 @@ void create_jobs_task(void *pvParameters)
     ESP_LOGW(TAG, "*** EXTRANONCE TEST MODE ACTIEF ***");
     ESP_LOGW(TAG, "   Version rolling: UIT (mask=0)");
     ESP_LOGW(TAG, "   Interval: %d ms", EN_TEST_INTERVAL_MS);
-    ESP_LOGW(TAG, "   Sequentie: 4R->4L->5R->5L->...->16");
+    ESP_LOGW(TAG, "   Sequentie: 4R->4L->5R->5L->...->16 (LOOP)");
     ESP_LOGW(TAG, "==============================================");
     int initial_interval_ms = EN_TEST_INTERVAL_MS;
 #else
@@ -291,21 +306,35 @@ void create_jobs_task(void *pvParameters)
             sched.sw_versions_rolled = 0;
 
 #if EN_TEST_MODE
+            /* Reset alleen bij clean_jobs of eerste keer.
+             * Bij clean_jobs=false: behoud de test-state, ga door waar
+             * we gebleven waren. Zo verstoort een pool-notify de lopende
+             * 25-stappen cyclus NIET.
+             */
             if (new_work->clean_jobs || !sched.en_test.initialized) {
+                sched.en_test.round++;
                 en_test_reset(&sched.en_test);
-                ESP_LOGI(TAG, "EN test: RESET (clean_jobs=%d) start=0x%016" PRIx64,
-                         (int)new_work->clean_jobs, en_test_current(&sched.en_test));
-            } else {
-                ESP_LOGI(TAG, "EN test: vervolg (clean_jobs=0) next=0x%016" PRIx64,
+                ESP_LOGI(TAG, "EN test: RESET (clean_jobs=%d) ronde=%u start=0x%016" PRIx64,
+                         (int)new_work->clean_jobs,
+                         (unsigned)sched.en_test.round,
                          en_test_current(&sched.en_test));
+                sched.extranonce_2 = en_test_current(&sched.en_test);
+                sched.need_build = true;
+            } else {
+                /* Behoud huidige stap: geen need_build forceren als we
+                 * midden in de sequentie zitten — de bestaande cyclus
+                 * loopt gewoon door via de gewone timer.
+                 */
+                if (!sched.en_test.initialized) {
+                    sched.need_build = true;
+                }
             }
-            sched.extranonce_2 = en_test_current(&sched.en_test);
 #else
             en_test_reset(&sched.en_test);
             sched.extranonce_2 = en_test_current(&sched.en_test);
+            sched.need_build = true;
 #endif
 
-            sched.need_build = true;
             sched.exhausted = false;
 
             if (!new_work->clean_jobs && asic_working && job_interval_ms > 0) {
@@ -350,9 +379,10 @@ void create_jobs_task(void *pvParameters)
                 sched.need_build = false;
 
 #if EN_TEST_MODE
-                ESP_LOGI(TAG, "EN digits=%2u %-5s extranonce2=0x%016" PRIx64,
+                ESP_LOGI(TAG, "EN [ronde %u] digits=%2u %-5s extranonce2=0x%016" PRIx64,
+                         (unsigned)sched.en_test.round,
                          (unsigned)sched.en_test.digit_count,
-                         sched.en_test.left_aligned ? "left" : "right",
+                         sched.en_test.left_aligned ? "LEFT" : "RIGHT",
                          sched.extranonce_2);
 #endif
             } else {
