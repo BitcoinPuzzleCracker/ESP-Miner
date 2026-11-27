@@ -36,9 +36,9 @@ typedef struct {
     bool exhausted;
 } job_scheduler_state_t;
 
-// Stap voor stap (4, 5, 6, 7, ... -> max_hex_digits):
-// 1) willekeurige waarde met `current_digits` hex-cijfers (bijv. 0000000000009176)
-// 2) dezelfde waarde links verschoven (bijv. 9176000000000000)
+// Volgorde per lengte (4, 5, 6, 7, ... -> max_hex_digits):
+// 1) RECHTS: random waarde met `current_digits` hex-cijfers (bijv. 000000000000A3F9)
+// 2) LINKS:  hetzelfde getal links uitgelijnd     (bijv. A3F9000000000000)
 // Daarna `current_digits++` tot `max_hex_digits` en weer terug naar 4.
 static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
 {
@@ -54,43 +54,44 @@ static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
 
     static int current_digits = 4;
     static uint64_t current_rand_val = 0;
-    static bool send_shifted_left = false;
+    static bool next_is_left = false; // false = eerst rechts, true = daarna links met zelfde getal
 
     if (current_digits > max_hex_digits || current_digits < start_digits) {
         current_digits = start_digits;
-        send_shifted_left = false;
+        next_is_left = false;
     }
 
-    if (!send_shifted_left) {
-        uint64_t r = ((uint64_t) esp_random() << 32) | (uint64_t) esp_random();
+    if (!next_is_left) {
+        uint64_t r = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
 
         if (current_digits == 16) {
             current_rand_val = r;
         } else {
             uint64_t min_val = (current_digits == 1) ? 0ULL : (1ULL << ((current_digits - 1) * 4));
-            uint64_t span = (1ULL << (current_digits * 4)) - min_val;
+            uint64_t max_inclusive = (1ULL << (current_digits * 4)) - 1ULL;
+            uint64_t span = max_inclusive - min_val + 1ULL;
             current_rand_val = min_val + (r % span);
         }
 
-        if (current_digits == max_hex_digits) {
-            current_digits = start_digits;
-            send_shifted_left = false;
+        if (current_digits < 16) {
+            next_is_left = true;
         } else {
-            send_shifted_left = true;
+            current_digits = start_digits;
+            next_is_left = false;
         }
 
-        return current_rand_val;
+        return current_rand_val; // Rechts
     } else {
-        int shift_bits = (max_hex_digits - current_digits) * 4;
-        uint64_t shifted_val = current_rand_val << shift_bits;
+        int shift_bits = (16 - current_digits) * 4;
+        uint64_t left_val = (shift_bits > 0) ? (current_rand_val << shift_bits) : current_rand_val;
 
-        send_shifted_left = false;
+        next_is_left = false;
         current_digits++;
         if (current_digits > max_hex_digits) {
             current_digits = start_digits;
         }
 
-        return shifted_val;
+        return left_val; // Links (zelfde getal)
     }
 }
 
