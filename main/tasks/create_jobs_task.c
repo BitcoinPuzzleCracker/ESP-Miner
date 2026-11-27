@@ -19,6 +19,7 @@ static const char *TAG = "create_jobs_task";
 
 #define MIN_JOB_RUNTIME_MS 1000
 
+/* ================================================================== */
 #define EN_TEST_MODE              1
 #define EN_TEST_INTERVAL_MS       1000
 
@@ -77,9 +78,8 @@ static void en_test_advance(en_test_state_t *t)
                 return;
             }
             t->samples_done = 0;
-            t->digit_count++;
-            if (t->digit_count > EN_TEST_DIGITS_MAX) { t->exhausted = true; return; }
-            t->base_value = en_test_gen_random(t->digit_count);
+            /* 16 -> klaar. Blijf op 16 staan i.p.v. 17. */
+            t->exhausted = true;
             return;
         }
         t->left_aligned = true;
@@ -99,6 +99,8 @@ static void en_test_advance(en_test_state_t *t)
     if (t->digit_count > EN_TEST_DIGITS_MAX) { t->exhausted = true; return; }
     t->base_value = en_test_gen_random(t->digit_count);
 }
+
+/* ================================================================== */
 
 typedef struct {
     asic_job_t active_asic_job;
@@ -164,9 +166,10 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     en_test_advance(&sched->en_test);
 
     if (sched->en_test.exhausted) {
-        sched->en_test.round++;
-        ESP_LOGI(TAG, "EN test: ronde %u klaar -> HERSTART vanaf 4",
+        /* LOOP: ronde klaar -> meteen opnieuw beginnen */
+        ESP_LOGI(TAG, "EN LOOP: ronde %u klaar -> HERSTART vanaf 4",
                  (unsigned)sched->en_test.round);
+        sched->en_test.round++;
         en_test_reset(&sched->en_test);
         sched->extranonce_2 = en_test_current(&sched->en_test);
         sched->need_build = true;
@@ -208,15 +211,20 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ==========================================================
-     *  BUILD MARKER met compile-tijd. Als de tijd niet verandert
-     *  na je flash -> binary is NIET opnieuw gecompileerd!
-     * ========================================================== */
-    ESP_LOGE(TAG, "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-    ESP_LOGE(TAG, "@@@ BUILD v7 %s %s @@@", __DATE__, __TIME__);
-    ESP_LOGE(TAG, "@@@ EN_TEST_MODE = %d @@@", EN_TEST_MODE);
-    ESP_LOGE(TAG, "@@@ INTERVAL = %d ms @@@", EN_TEST_INTERVAL_MS);
-    ESP_LOGE(TAG, "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+    /* ============== BUILD MARKER — ONMISKENBAAR ============== */
+    ESP_LOGE(TAG, "");
+    ESP_LOGE(TAG, "###############################################");
+    ESP_LOGE(TAG, "#                                             #");
+    ESP_LOGE(TAG, "#   B I T A X E   E N - T E S T   v 8        #");
+    ESP_LOGE(TAG, "#                                             #");
+    ESP_LOGE(TAG, "#   Build: %s %s", __DATE__, __TIME__);
+    ESP_LOGE(TAG, "#   EN_TEST_MODE          = %d", EN_TEST_MODE);
+    ESP_LOGE(TAG, "#   EN_TEST_INTERVAL_MS   = %d", EN_TEST_INTERVAL_MS);
+    ESP_LOGE(TAG, "#   LOOP-FIX              = ACTIEF");
+    ESP_LOGE(TAG, "#                                             #");
+    ESP_LOGE(TAG, "###############################################");
+    ESP_LOGE(TAG, "");
+    /* ========================================================= */
 
     job_scheduler_state_t sched = { .need_build = true };
 
@@ -243,15 +251,16 @@ void create_jobs_task(void *pvParameters)
         int job_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, active_mask);
 #endif
 
-        /* Diagnostiek elke 5 s: bewijst dat loop draait */
+        /* Diagnostiek elke 5 s — bewijst dat loop draait op 1 s */
         uint64_t diag_now = esp_timer_get_time();
         if (diag_now - last_diag_us > 5000000ULL) {
             last_diag_us = diag_now;
-            ESP_LOGW(TAG, "LOOP iter=%u interval=%dms need_build=%d digit=%u left=%d round=%u",
+            ESP_LOGW(TAG, "LOOP iter=%u interval=%dms need_build=%d digit=%u left=%d round=%u exhausted=%d",
                      (unsigned)loop_count, job_interval_ms, (int)sched.need_build,
                      (unsigned)sched.en_test.digit_count,
                      (int)sched.en_test.left_aligned,
-                     (unsigned)sched.en_test.round);
+                     (unsigned)sched.en_test.round,
+                     (int)sched.exhausted);
         }
 
         uint64_t wait_start_us = esp_timer_get_time();
@@ -291,6 +300,8 @@ void create_jobs_task(void *pvParameters)
             sched.sw_versions_rolled = 0;
 
 #if EN_TEST_MODE
+            /* Alleen bij clean_jobs resetten — anders loopt de sequentie
+             * gewoon door op de 1 s timer. */
             if (new_work->clean_jobs || !sched.en_test.initialized) {
                 sched.en_test.round++;
                 en_test_reset(&sched.en_test);
@@ -300,6 +311,8 @@ void create_jobs_task(void *pvParameters)
                          en_test_current(&sched.en_test));
                 sched.extranonce_2 = en_test_current(&sched.en_test);
                 sched.need_build = true;
+            } else {
+                ESP_LOGI(TAG, "EN test: vervolg (clean_jobs=0) — state blijft, timer loopt door");
             }
 #else
             en_test_reset(&sched.en_test);
