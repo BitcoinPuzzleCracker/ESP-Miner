@@ -36,11 +36,10 @@ typedef struct {
     bool exhausted;
 } job_scheduler_state_t;
 
-// Genereert stap voor stap (4, 5, 6, 7, ... -> max_hex_digits) een willekeurige
-// extranonce2 met exact `current_digits` hex-cijfers:
-// 1) eerst rechts uitgelijnd (bijv. 0000000000003951)
-// 2) direct daarna dezelfde waarde links uitgelijnd (bijv. 3951000000000000)
-// Daarna gaat `current_digits` met 1 omhoog tot `max_hex_digits` en herhaalt de cyclus.
+// Stap voor stap (4, 5, 6, 7, ... -> max_hex_digits):
+// 1) willekeurige waarde met `current_digits` hex-cijfers (bijv. 0000000000009176)
+// 2) dezelfde waarde links verschoven (bijv. 9176000000000000)
+// Daarna `current_digits++` tot `max_hex_digits` en weer terug naar 4.
 static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
 {
     int max_hex_digits = extranonce_2_len * 2;
@@ -73,8 +72,6 @@ static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
             current_rand_val = min_val + (r % span);
         }
 
-        // Als current_digits gelijk is aan max_hex_digits (bijv. 16), is links en rechts gelijk;
-        // sla dan de dubbele verschoven stap over en ga direct door naar de volgende cyclus.
         if (current_digits == max_hex_digits) {
             current_digits = start_digits;
             send_shifted_left = false;
@@ -179,9 +176,6 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
 void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
-
-    // active_jobs slots are zeroed by SYSTEM_init_system(),
-    // before any task that touches them can run.
 
     job_scheduler_state_t sched = {
         .need_build = true,
