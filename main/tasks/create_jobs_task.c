@@ -6,7 +6,7 @@
 
 #include "global_state.h"
 #include "esp_log.h"
-#include "esp_system.h"
+#include "esp_random.h"
 #include "mining.h"
 #include "miner_job.h"
 #include "string.h"
@@ -20,6 +20,7 @@
 static const char *TAG = "create_jobs_task";
 
 #define MIN_JOB_RUNTIME_MS 1000
+#define DEFAULT_EXTRANONCE_2_LEN 8
 
 typedef struct {
     asic_job_t active_asic_job;
@@ -146,7 +147,6 @@ static TickType_t compute_wait_ticks(const GlobalState *GLOBAL_STATE,
 static void advance_work_cursor(job_scheduler_state_t *sched,
                                 uint32_t hw_version_mask,
                                 uint8_t packet_midstates,
-                                int extranonce_2_len,
                                 bool built)
 {
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
@@ -169,7 +169,7 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     }
 
     if (miner_job_is_rollable(sched->current_work)) {
-        sched->extranonce_2 = get_next_custom_extranonce2(extranonce_2_len);
+        sched->extranonce_2 = get_next_custom_extranonce2(DEFAULT_EXTRANONCE_2_LEN);
         sched->need_build = true;
     } else if (built) {
         sched->exhausted = true;
@@ -209,11 +209,6 @@ void create_jobs_task(void *pvParameters)
             sched.last_send_time_us = 0;
         }
 
-        int enonce2_len = (int)GLOBAL_STATE->extranonce_2_len;
-        if (enonce2_len < 1) {
-            enonce2_len = 8;
-        }
-
         if (notified == pdTRUE) {
             if (slot_notify == CREATE_JOBS_NOTIFY_CLEAR_WORK) {
                 ESP_LOGI(TAG, "Work Cleared");
@@ -241,7 +236,7 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_sent = false;
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
-            sched.extranonce_2 = get_next_custom_extranonce2(enonce2_len);
+            sched.extranonce_2 = get_next_custom_extranonce2(DEFAULT_EXTRANONCE_2_LEN);
             sched.need_build = true;
             sched.exhausted = false;
 
@@ -307,7 +302,6 @@ void create_jobs_task(void *pvParameters)
             advance_work_cursor(&sched,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.hw_version_mask,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.packet_midstates,
-                                enonce2_len,
                                 built);
         }
     }
