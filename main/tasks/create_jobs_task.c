@@ -19,13 +19,9 @@ static const char *TAG = "create_jobs_task";
 
 #define MIN_JOB_RUNTIME_MS 1000
 
-/* ------------------------------------------------------------------ *
- *  EXTRANONCE TEST MODE
- *  1 = test    (version rolling UIT, vaste korte interval)
- *  0 = normaal (ongewijzigd gedrag)
- * ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
 #define EN_TEST_MODE              1
-#define EN_TEST_INTERVAL_MS       1000   /* 1 s per extranonce-stap */
+#define EN_TEST_INTERVAL_MS       1000
 
 #define EN_TEST_DIGITS_MIN         4
 #define EN_TEST_DIGITS_MAX         16
@@ -61,9 +57,9 @@ static uint64_t en_test_current(const en_test_state_t *t)
 
 static void en_test_reset(en_test_state_t *t)
 {
-    t->digit_count  = EN_TEST_DIGITS_MIN;                 /* 4 */
-    t->left_aligned = false;                              /* eerst rechts */
-    t->base_value   = en_test_gen_random(EN_TEST_DIGITS_MIN);  /* random start */
+    t->digit_count  = EN_TEST_DIGITS_MIN;
+    t->left_aligned = false;
+    t->base_value   = en_test_gen_random(EN_TEST_DIGITS_MIN);
     t->samples_done = 0;
     t->initialized  = true;
     t->exhausted    = false;
@@ -73,10 +69,8 @@ static void en_test_advance(en_test_state_t *t)
 {
     if (!t->initialized || t->exhausted) return;
 
-    /* 1) rechts -> links: zelfde base, hoge bits */
     if (!t->left_aligned) {
         if (t->digit_count >= 16) {
-            /* 16 cijfers: links == rechts, geen aparte stap */
             t->samples_done++;
             if (t->samples_done < EN_TEST_SAMPLES_PER_STAGE) {
                 t->base_value = en_test_gen_random(t->digit_count);
@@ -92,7 +86,6 @@ static void en_test_advance(en_test_state_t *t)
         return;
     }
 
-    /* 2) links -> volgende sample of volgende cijfer-lengte */
     t->samples_done++;
     t->left_aligned = false;
 
@@ -103,7 +96,6 @@ static void en_test_advance(en_test_state_t *t)
 
     t->samples_done = 0;
     t->digit_count++;
-
     if (t->digit_count > EN_TEST_DIGITS_MAX) { t->exhausted = true; return; }
     t->base_value = en_test_gen_random(t->digit_count);
 }
@@ -127,9 +119,7 @@ typedef struct {
 static void send_asic_job(GlobalState *GLOBAL_STATE, const miner_job_t *miner_job,
                           const asic_job_t *job)
 {
-    if (!GLOBAL_STATE->ASIC_initalized) {
-        return;
-    }
+    if (!GLOBAL_STATE->ASIC_initalized) return;
 
     asic_job_t next_job = *job;
     next_job.ntime = miner_job->ntime;
@@ -179,17 +169,21 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     (void)hw_version_mask;
     (void)packet_midstates;
 
-    if (built && miner_job_is_rollable(sched->current_work)) {
-        en_test_advance(&sched->en_test);
-        if (sched->en_test.exhausted) {
-            sched->exhausted = true;
-            ESP_LOGI(TAG, "EN test: KLAAR (alle stappen 4..16 doorlopen)");
-        } else {
-            sched->extranonce_2 = en_test_current(&sched->en_test);
-            sched->need_build   = true;
-        }
-    } else if (built) {
+    if (!built) return;
+
+    /* In TEST_MODE negeren we miner_job_is_rollable volledig.
+     * Reden: die functie checkt op version-rolling mogelijkheden, maar
+     * we hebben version rolling juist UITgezet. Resultaat was dat
+     * exhausted=true werd gezet na 1 stap en de loop dan 30 s bleef
+     * wachten op een nieuwe pool-job.
+     */
+    en_test_advance(&sched->en_test);
+    if (sched->en_test.exhausted) {
         sched->exhausted = true;
+        ESP_LOGI(TAG, "EN test: KLAAR (alle stappen 4..16 doorlopen)");
+    } else {
+        sched->extranonce_2 = en_test_current(&sched->en_test);
+        sched->need_build   = true;
     }
 #else
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
@@ -228,11 +222,8 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ================================================================
-     *  BUILD-MARKER — deze MOET je in de log zien na flashen
-     * ================================================================ */
     ESP_LOGE(TAG, "#################################");
-    ESP_LOGE(TAG, "### BUILD CHECK v4 - TEST MODE ###");
+    ESP_LOGE(TAG, "### BUILD CHECK v5 - TEST MODE ###");
     ESP_LOGE(TAG, "### EN_TEST_MODE = %d         ###", EN_TEST_MODE);
     ESP_LOGE(TAG, "### INTERVAL     = %d ms     ###", EN_TEST_INTERVAL_MS);
     ESP_LOGE(TAG, "#################################");
@@ -335,7 +326,6 @@ void create_jobs_task(void *pvParameters)
 
         if (!sched.current_work_sent && GLOBAL_STATE->ASIC_initalized) {
 #if EN_TEST_MODE
-            /* ASIC version rolling UIT: mask = 0 */
             if (sched.current_version_mask != 0) {
                 ESP_LOGW(TAG, "Set chip version rolls 0 (TEST MODE)");
                 ASIC_set_version_mask(GLOBAL_STATE, 0);
@@ -362,7 +352,7 @@ void create_jobs_task(void *pvParameters)
 #if EN_TEST_MODE
                 ESP_LOGI(TAG, "EN digits=%2u %-5s extranonce2=0x%016" PRIx64,
                          (unsigned)sched.en_test.digit_count,
-                         sched.en_test.left_aligned ? "LEFT" : "RIGHT",
+                         sched.en_test.left_aligned ? "left" : "right",
                          sched.extranonce_2);
 #endif
             } else {
