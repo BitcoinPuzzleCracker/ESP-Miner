@@ -1,16 +1,14 @@
 #include <sys/time.h>
 #include <limits.h>
 #include <inttypes.h>
-#include <stdbool.h>
-#include <stdint.h>
 
 #include "global_state.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "mining.h"
 #include "miner_job.h"
 #include "string.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 
 #include "asic.h"
 #include "create_jobs_task.h"
@@ -20,7 +18,107 @@
 static const char *TAG = "create_jobs_task";
 
 #define MIN_JOB_RUNTIME_MS 1000
-#define DEFAULT_EXTRANONCE_2_LEN 8
+
+/* ------------------------------------------------------------------ *
+ *  Extranonce-testsequentie
+ *
+ *  Patroon (per cijfer-lengte, eerst rechts dan links):
+ *    4 cijfers  : random  ->  zelfde waarde links uitgelijnd
+ *    5 cijfers  : random  ->  zelfde waarde links uitgelijnd
+ *    6 cijfers  : random  ->  zelfde waarde links uitgelijnd
+ *    ...
+ *    16 cijfers : random uint64 (links == rechts, want geen shift)
+ *
+ *  Per cijfer-lengte kunnen meerdere random samples genomen worden.
+ * ------------------------------------------------------------------ */
+#define EN_TEST_DIGITS_MIN         4
+#define EN_TEST_DIGITS_MAX         16
+#define EN_TEST_SAMPLES_PER_STAGE  1    /* verhoog voor grondiger test */
+
+typedef struct {
+    uint8_t  digit_count;     /* 4 .. 16 */
+    bool     left_aligned;    /* false = rechts (lage bits), true = links */
+    uint64_t base_value;      /* random waarde zonder alignment */
+    uint16_t samples_done;    /* samples reeds gedaan op deze lengte */
+    bool     initialized;
+    bool     exhausted;
+} en_test_state_t;
+
+static uint64_t en_test_gen_random(uint8_t digits)
+{
+    uint64_t r = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+    if (digits >= 16) return r;
+    uint64_t mask = (UINT64_C(1) << (digits * 4)) - 1ULL;
+    return r & mask;
+}
+
+static uint64_t en_test_place(uint64_t value, uint8_t digits, bool left)
+{
+    if (!left) return value;
+    return value << ((16 - digits) * 4);
+}
+
+static uint64_t en_test_current(const en_test_state_t *t)
+{
+    return en_test_place(t->base_value, t->digit_count, t->left_aligned);
+}
+
+static void en_test_reset(en_test_state_t *t)
+{
+    t->digit_count  = EN_TEST_DIGITS_MIN;
+    t->left_aligned = false;
+    t->base_value   = en_test_gen_random(EN_TEST_DIGITS_MIN);  /* random start */
+    t->samples_done = 0;
+    t->initialized  = true;
+    t->exhausted    = false;
+}
+
+static void en_test_advance(en_test_state_t *t)
+{
+    if (!t->initialized || t->exhausted) return;
+
+    /* 1) rechts -> links: zelfde base, hoge bits */
+    if (!t->left_aligned) {
+        if (t->digit_count >= 16) {
+            /* geen aparte links-variant bij volle 64-bit */
+            t->samples_done++;
+            t->left_aligned = false;
+            if (t->samples_done < EN_TEST_SAMPLES_PER_STAGE) {
+                t->base_value = en_test_gen_random(t->digit_count);
+                return;
+            }
+            t->samples_done = 0;
+            t->digit_count++;
+            if (t->digit_count > EN_TEST_DIGITS_MAX) {
+                t->exhausted = true;
+                return;
+            }
+            t->base_value = en_test_gen_random(t->digit_count);
+            return;
+        }
+        t->left_aligned = true;
+        return;
+    }
+
+    /* 2) links -> volgende sample of volgende cijfer-lengte */
+    t->samples_done++;
+    t->left_aligned = false;
+
+    if (t->samples_done < EN_TEST_SAMPLES_PER_STAGE) {
+        t->base_value = en_test_gen_random(t->digit_count);
+        return;
+    }
+
+    t->samples_done = 0;
+    t->digit_count++;
+
+    if (t->digit_count > EN_TEST_DIGITS_MAX) {
+        t->exhausted = true;
+        return;
+    }
+    t->base_value = en_test_gen_random(t->digit_count);
+}
+/* ------------------------------------------------------------------ */
 
 typedef struct {
     asic_job_t active_asic_job;
@@ -34,66 +132,8 @@ typedef struct {
     bool current_work_decoded;
     bool need_build;
     bool exhausted;
+    en_test_state_t en_test;
 } job_scheduler_state_t;
-
-// Volgorde per lengte (4, 5, 6, 7, ... -> max_hex_digits):
-// 1) RECHTS: random waarde met `current_digits` hex-cijfers (bijv. 000000000000A3F9)
-// 2) LINKS:  hetzelfde getal links uitgelijnd     (bijv. A3F9000000000000)
-// Daarna `current_digits++` tot `max_hex_digits` en weer terug naar 4.
-static uint64_t get_next_custom_extranonce2(int extranonce_2_len)
-{
-    int max_hex_digits = extranonce_2_len * 2;
-    if (max_hex_digits > 16) {
-        max_hex_digits = 16;
-    }
-    if (max_hex_digits < 1) {
-        return 0;
-    }
-
-    const int start_digits = (max_hex_digits >= 4) ? 4 : 1;
-
-    static int current_digits = 4;
-    static uint64_t current_rand_val = 0;
-    static bool next_is_left = false; // false = eerst rechts, true = daarna links met zelfde getal
-
-    if (current_digits > max_hex_digits || current_digits < start_digits) {
-        current_digits = start_digits;
-        next_is_left = false;
-    }
-
-    if (!next_is_left) {
-        uint64_t r = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
-
-        if (current_digits == 16) {
-            current_rand_val = r;
-        } else {
-            uint64_t min_val = (current_digits == 1) ? 0ULL : (1ULL << ((current_digits - 1) * 4));
-            uint64_t max_inclusive = (1ULL << (current_digits * 4)) - 1ULL;
-            uint64_t span = max_inclusive - min_val + 1ULL;
-            current_rand_val = min_val + (r % span);
-        }
-
-        if (current_digits < 16) {
-            next_is_left = true;
-        } else {
-            current_digits = start_digits;
-            next_is_left = false;
-        }
-
-        return current_rand_val; // Rechts
-    } else {
-        int shift_bits = (16 - current_digits) * 4;
-        uint64_t left_val = (shift_bits > 0) ? (current_rand_val << shift_bits) : current_rand_val;
-
-        next_is_left = false;
-        current_digits++;
-        if (current_digits > max_hex_digits) {
-            current_digits = start_digits;
-        }
-
-        return left_val; // Links (zelfde getal)
-    }
-}
 
 static void send_asic_job(GlobalState *GLOBAL_STATE, const miner_job_t *miner_job,
                           const asic_job_t *job)
@@ -167,8 +207,14 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     }
 
     if (miner_job_is_rollable(sched->current_work)) {
-        sched->extranonce_2 = get_next_custom_extranonce2(DEFAULT_EXTRANONCE_2_LEN);
-        sched->need_build = true;
+        /* vervangt de oude sched->extranonce_2++ */
+        en_test_advance(&sched->en_test);
+        if (sched->en_test.exhausted) {
+            sched->exhausted = true;
+        } else {
+            sched->extranonce_2 = en_test_current(&sched->en_test);
+            sched->need_build   = true;
+        }
     } else if (built) {
         sched->exhausted = true;
     }
@@ -177,6 +223,9 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
 void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
+
+    // active_jobs slots are zeroed by SYSTEM_init_system(),
+    // before any task that touches them can run.
 
     job_scheduler_state_t sched = {
         .need_build = true,
@@ -231,7 +280,11 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_sent = false;
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
-            sched.extranonce_2 = get_next_custom_extranonce2(DEFAULT_EXTRANONCE_2_LEN);
+
+            /* <<< extranonce-testsequentie resetten >>> */
+            en_test_reset(&sched.en_test);
+            sched.extranonce_2 = en_test_current(&sched.en_test);
+
             sched.need_build = true;
             sched.exhausted = false;
 
