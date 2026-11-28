@@ -20,24 +20,117 @@ static const char *TAG = "create_jobs_task";
 #define MIN_JOB_RUNTIME_MS 1000
 
 /* ================================================================== *
- *  v9 - NORMAAL MINEN (EN_TEST_MODE = 0)
- *
- *  Deze versie heeft ALLEEN de productie-code actief.
- *  De test-modus blokken zijn volledig weggecompileerd door de
- *  preprocessor (#if 0 wordt niet meegenomen in de binary).
- *
- *  Verwachte boot-log:
- *    #   B I T A X E   v 9   (NORMAL MODE)
- *    #   EN_TEST_MODE = 0
- *    ASIC Job Interval: <ASIC-config> ms  (NIET 1000)
- *
- *  Verwachte runtime-log:
- *    Set chip version rolls 65535     (rolling AAN)
- *    ver: 2015E000 -> 2028A000 -> ... (versie verandert)
- *    GEEN "EN [ronde" regels
- *    GEEN "LOOP iter=" regels
+ *  v9 — EN_TEST_MODE = 0  (NORMAAL MINEN)
+ *  Geen test-code in de binary. Alleen standaard mining-gedrag.
  * ================================================================== */
 #define EN_TEST_MODE              0
+
+/* Extranonce test-state struct (alleen gebruikt als EN_TEST_MODE=1,
+ * hier aanwezig voor de compiler maar niet uitgevoerd) */
+typedef struct {
+    uint8_t  digit_count;
+    bool     left_aligned;
+    uint64_t base_value;
+    uint16_t samples_done;
+    bool     initialized;
+    bool     exhausted;
+    uint32_t round;
+} en_test_state_t;
+
+static void en_test_reset(en_test_state_t *t)
+{
+    memset(t, 0, sizeof(*t));
+    t->initialized = true;
+}
+
+static uint64_t en_test_current(const en_test_state_t *t)
+{
+    (void)t;
+    return 0;
+}
+
+static void en_test_advance(en_test_state_t *t)
+{
+    (void)t;
+}
+
+typedef struct {
+    asic_job_t active_asic_job;
+    miner_job_t *current_work;
+    uint64_t extranonce_2;
+    uint32_t current_version_mask;
+    uint32_t sw_versions_rolled;
+    uint64_t last_send_time_us;
+    uint64_t last_cycle_time_us;
+    bool current_work_sent;
+    bool current_work_decoded;
+    bool need_build;
+    bool exhausted;
+    en_test_state_t en_test;
+} job_scheduler_state_t;
+
+static void send_asic_job(GlobalState *GLOBAL_STATE, const miner_job_t *miner_job,
+                          const asic_job_t *job)
+{
+    if (!GLOBAL_STATE->ASIC_initalized) return;
+    asic_job_t next_job = *job;
+    next_job.ntime = miner_job->ntime;
+    next_job.nbits = miner_job->nbits;
+    memcpy(next_job.pool_target, miner_job->pool_target, sizeof(next_job.pool_target));
+    ASIC_send_job(GLOBAL_STATE, &next_job);
+}
+
+static TickType_t compute_wait_ticks(const GlobalState *GLOBAL_STATE,
+                                     const job_scheduler_state_t *sched,
+                                     int job_interval_ms,
+                                     uint64_t now_us)
+{
+    if (sched->current_work == NULL || sched->exhausted) {
+        return portMAX_DELAY;
+    }
+    if (!GLOBAL_STATE->ASIC_initalized) {
+        return pdMS_TO_TICKS(1000);
+    }
+    if (!sched->current_work_sent) {
+        if (sched->last_send_time_us == 0 || job_interval_ms <= 0) return 0;
+        int throttle_ms = (job_interval_ms < MIN_JOB_RUNTIME_MS) ? job_interval_ms : MIN_JOB_RUNTIME_MS;
+        int64_t elapsed_ms = (int64_t)((now_us - sched->last_send_time_us) / 1000ULL);
+        int64_t remaining_ms = (int64_t)throttle_ms - elapsed_ms;
+        return (remaining_ms > 0) ? pdMS_TO_TICKS((uint32_t)remaining_ms) : 0;
+    }
+    if (job_interval_ms <= 0) return 0;
+    int64_t elapsed_ms = (int64_t)((now_us - sched->last_cycle_time_us) / 1000ULL);
+    int64_t remaining_ms = (int64_t)job_interval_ms - elapsed_ms;
+    return (remaining_ms > 0) ? pdMS_TO_TICKS((uint32_t)remaining_ms) : 0;
+}
+
+static void advance_work_cursor(job_scheduler_state_t *sched,
+                                uint32_t hw_version_mask,
+                                uint8_t packet_midstates,
+                                bool built)
+{
+    uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
+    uint8_t step = (packet_midstates > 0) ? packet_midstates : 1;
+
+    if (built && sw_mask != 0) {
+        for (uint8_t i = 0; i < step; i++) {
+            sched->active_asic_job.version = increment_bitmask(sched->active_asic_job.version, sw_mask);
+        }
+        sched->sw_versions_rolled += step;
+        int pop = __builtin_popcount(sw_mask);
+        uint64_t max_versions = UINT64_C(1) << pop;
+        if ((uint64_t)sched->sw_versions_rolled < max_versions) return;
+        sched->sw_versions_rolled = 0;
+        sched->active_asic_job.version = sched->current_work->version;
+    }
+
+    if (miner_job_is_rollable(sched->current_work)) {
+        sched->extranonce_2++;
+        sched->need_build = true;
+    } else if (built) {
+        sched->exhausted = true;
+    }
+}
 
 void create_jobs_task(void *pvParameters)
 {
@@ -62,7 +155,6 @@ void create_jobs_task(void *pvParameters)
 #endif
 
     job_scheduler_state_t sched = { .need_build = true };
-    (void)sched;
 
     int initial_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, BIP320_VERSION_ROLLING_MASK);
     ESP_LOGI(TAG, "ASIC Job Interval: %d ms", initial_interval_ms);
@@ -110,8 +202,8 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
 
-            en_test_reset(&sched.en_test);
-            sched.extranonce_2 = en_test_current(&sched.en_test);
+            /* Reset extranonce_2 bij nieuw werk */
+            sched.extranonce_2 = 0;
             sched.need_build = true;
             sched.exhausted = false;
 
