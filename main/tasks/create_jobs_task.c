@@ -20,13 +20,30 @@ static const char *TAG = "create_jobs_task";
 #define MIN_JOB_RUNTIME_MS 1000
 
 /* ================================================================== *
- *  v9 — EN_TEST_MODE = 0  (NORMAAL MINEN)
- *  Geen test-code in de binary. Alleen standaard mining-gedrag.
+ *  v10 — RANDOM EXTRANONCE + NORMAAL MINING
+ *
+ *  EN_TEST_MODE = 1:
+ *    - Random 4-cijferige extranonce2 (RIGHT = lage bits)
+ *    - Zelfde waarde LEFT (hoge bits)
+ *    - Daarna 5 cijfers RIGHT -> LEFT
+ *    - 6, 7, ... tot 16 RIGHT
+ *    - Dan HERSTART met nieuwe random startwaarde
+ *    - MET version rolling AAN (65535 versies per extranonce)
+ *    - MET ASIC-config interval (248699 ms in jouw setup)
+ *    - Reset bij clean_jobs=true (nieuwe block)
+ *
+ *  EN_TEST_FORCE_INTERVAL:
+ *    0      = gebruik ASIC-config (248s per stap, ~1u45m per ronde)
+ *    30000  = forceer 30s per stap (~12 min per ronde)
+ *    10000  = forceer 10s per stap (~4 min per ronde)
  * ================================================================== */
-#define EN_TEST_MODE              0
+#define EN_TEST_MODE              1
+#define EN_TEST_FORCE_INTERVAL    0
 
-/* Extranonce test-state struct (alleen gebruikt als EN_TEST_MODE=1,
- * hier aanwezig voor de compiler maar niet uitgevoerd) */
+#define EN_TEST_DIGITS_MIN         4
+#define EN_TEST_DIGITS_MAX         16
+#define EN_TEST_SAMPLES_PER_STAGE  1
+
 typedef struct {
     uint8_t  digit_count;
     bool     left_aligned;
@@ -37,21 +54,66 @@ typedef struct {
     uint32_t round;
 } en_test_state_t;
 
-static void en_test_reset(en_test_state_t *t)
+static uint64_t en_test_gen_random(uint8_t digits)
 {
-    memset(t, 0, sizeof(*t));
-    t->initialized = true;
+    uint64_t r = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+    if (digits >= 16) return r;
+    uint64_t mask = (UINT64_C(1) << (digits * 4)) - 1ULL;
+    return r & mask;
+}
+
+static uint64_t en_test_place(uint64_t value, uint8_t digits, bool left)
+{
+    if (!left) return value;
+    return value << ((16 - digits) * 4);
 }
 
 static uint64_t en_test_current(const en_test_state_t *t)
 {
-    (void)t;
-    return 0;
+    return en_test_place(t->base_value, t->digit_count, t->left_aligned);
+}
+
+static void en_test_reset(en_test_state_t *t)
+{
+    t->digit_count  = EN_TEST_DIGITS_MIN;
+    t->left_aligned = false;
+    t->base_value   = en_test_gen_random(EN_TEST_DIGITS_MIN);
+    t->samples_done = 0;
+    t->initialized  = true;
+    t->exhausted    = false;
 }
 
 static void en_test_advance(en_test_state_t *t)
 {
-    (void)t;
+    if (!t->initialized || t->exhausted) return;
+
+    if (!t->left_aligned) {
+        if (t->digit_count >= 16) {
+            t->samples_done++;
+            if (t->samples_done < EN_TEST_SAMPLES_PER_STAGE) {
+                t->base_value = en_test_gen_random(t->digit_count);
+                return;
+            }
+            t->samples_done = 0;
+            t->exhausted = true;
+            return;
+        }
+        t->left_aligned = true;
+        return;
+    }
+
+    t->samples_done++;
+    t->left_aligned = false;
+
+    if (t->samples_done < EN_TEST_SAMPLES_PER_STAGE) {
+        t->base_value = en_test_gen_random(t->digit_count);
+        return;
+    }
+
+    t->samples_done = 0;
+    t->digit_count++;
+    if (t->digit_count > EN_TEST_DIGITS_MAX) { t->exhausted = true; return; }
+    t->base_value = en_test_gen_random(t->digit_count);
 }
 
 typedef struct {
@@ -112,21 +174,39 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
     uint8_t step = (packet_midstates > 0) ? packet_midstates : 1;
 
+    /* Version rolling — zoals normaal mining */
     if (built && sw_mask != 0) {
         for (uint8_t i = 0; i < step; i++) {
             sched->active_asic_job.version = increment_bitmask(sched->active_asic_job.version, sw_mask);
         }
         sched->sw_versions_rolled += step;
+
         int pop = __builtin_popcount(sw_mask);
         uint64_t max_versions = UINT64_C(1) << pop;
-        if ((uint64_t)sched->sw_versions_rolled < max_versions) return;
+        if ((uint64_t)sched->sw_versions_rolled < max_versions) {
+            return;  /* nog niet alle versies gedaan */
+        }
+
         sched->sw_versions_rolled = 0;
         sched->active_asic_job.version = sched->current_work->version;
     }
 
     if (miner_job_is_rollable(sched->current_work)) {
+#if EN_TEST_MODE
+        /* Random sequentie ipv +1 */
+        en_test_advance(&sched->en_test);
+        if (sched->en_test.exhausted) {
+            sched->en_test.round++;
+            ESP_LOGI(TAG, "EN ronde %u klaar -> HERSTART vanaf 4",
+                     (unsigned)sched->en_test.round);
+            en_test_reset(&sched->en_test);
+        }
+        sched->extranonce_2 = en_test_current(&sched->en_test);
+        sched->need_build = true;
+#else
         sched->extranonce_2++;
         sched->need_build = true;
+#endif
     } else if (built) {
         sched->exhausted = true;
     }
@@ -136,35 +216,48 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ============== BUILD MARKER v9 ============== */
+    /* ============== BUILD MARKER v10 ============== */
     ESP_LOGE(TAG, "");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "#                                             #");
-    ESP_LOGE(TAG, "#         B I T A X E   v 9                   #");
-    ESP_LOGE(TAG, "#         NORMAL MINING MODE                  #");
+    ESP_LOGE(TAG, "#         B I T A X E   v 1 0                 #");
+    ESP_LOGE(TAG, "#    RANDOM EXTRANONCE + NORMAL MINING        #");
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "#   Build: %s %s", __DATE__, __TIME__);
-    ESP_LOGE(TAG, "#   EN_TEST_MODE          = %d", EN_TEST_MODE);
+    ESP_LOGE(TAG, "#   EN_TEST_MODE           = %d", EN_TEST_MODE);
+    ESP_LOGE(TAG, "#   EN_TEST_FORCE_INTERVAL = %d", EN_TEST_FORCE_INTERVAL);
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "");
     /* =========================================== */
 
-#if EN_TEST_MODE
-#error "EN_TEST_MODE moet 0 zijn voor deze build!"
-#endif
-
     job_scheduler_state_t sched = { .need_build = true };
 
     int initial_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, BIP320_VERSION_ROLLING_MASK);
     ESP_LOGI(TAG, "ASIC Job Interval: %d ms", initial_interval_ms);
+
+#if EN_TEST_MODE
+    int per_stage_ms = (EN_TEST_FORCE_INTERVAL > 0) ? EN_TEST_FORCE_INTERVAL : initial_interval_ms;
+    int per_round_ms = per_stage_ms * 25;
+    ESP_LOGW(TAG, "=== EXTRANONCE SEQUENTIE ACTIEF ===");
+    ESP_LOGW(TAG, "  Patroon:    4R -> 4L -> 5R -> 5L -> ... -> 16");
+    ESP_LOGW(TAG, "  Per stap:   %d ms", per_stage_ms);
+    ESP_LOGW(TAG, "  Per ronde:  %d ms (~%d min)", per_round_ms, per_round_ms / 60000);
+    ESP_LOGW(TAG, "  Version rolling: AAN (65535 versies per extranonce)");
+    ESP_LOGW(TAG, "==================================");
+#endif
+
     ESP_LOGI(TAG, "ASIC Ready!");
 
     while (1) {
+#if EN_TEST_FORCE_INTERVAL > 0
+        int job_interval_ms = EN_TEST_FORCE_INTERVAL;
+#else
         uint32_t active_mask = (sched.current_work != NULL)
                                ? (sched.current_work_sent ? sched.current_work->version_mask : sched.current_version_mask)
                                : BIP320_VERSION_ROLLING_MASK;
         int job_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, active_mask);
+#endif
 
         uint64_t wait_start_us = esp_timer_get_time();
         TickType_t wait_ticks = compute_wait_ticks(GLOBAL_STATE, &sched, job_interval_ms, wait_start_us);
@@ -202,8 +295,19 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
 
-            /* Reset extranonce_2 bij nieuw werk */
+#if EN_TEST_MODE
+            if (new_work->clean_jobs || !sched.en_test.initialized) {
+                sched.en_test.round++;
+                en_test_reset(&sched.en_test);
+                ESP_LOGI(TAG, "EN RESET (clean_jobs=%d) ronde=%u start=0x%016" PRIx64,
+                         (int)new_work->clean_jobs,
+                         (unsigned)sched.en_test.round,
+                         en_test_current(&sched.en_test));
+            }
+            sched.extranonce_2 = en_test_current(&sched.en_test);
+#else
             sched.extranonce_2 = 0;
+#endif
             sched.need_build = true;
             sched.exhausted = false;
 
@@ -239,6 +343,14 @@ void create_jobs_task(void *pvParameters)
                                       &sched.active_asic_job)) {
                 built = true;
                 sched.need_build = false;
+
+#if EN_TEST_MODE
+                ESP_LOGI(TAG, "EN [ronde %u] digits=%2u %-5s extranonce2=0x%016" PRIx64,
+                         (unsigned)sched.en_test.round,
+                         (unsigned)sched.en_test.digit_count,
+                         sched.en_test.left_aligned ? "LEFT" : "RIGHT",
+                         sched.extranonce_2);
+#endif
             } else {
                 ESP_LOGE(TAG, "Failed to build ASIC job");
             }
