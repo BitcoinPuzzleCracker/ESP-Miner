@@ -20,22 +20,20 @@ static const char *TAG = "create_jobs_task";
 #define MIN_JOB_RUNTIME_MS 1000
 
 /* ================================================================== *
- *  v11 — RANDOM EXTRANONCE als VASTE MODUS
+ *  RANDOM EXTRANONCE — ALLE 65535 VERSIES PER STAP
  *
- *  - Random 4-cijferig (rechts) + zelfde links
- *  - Daarna 5, 6, ... 16 (elke keer rechts + links)
- *  - Bij 16 klaar -> automatisch herstart vanaf 4 (nieuwe random)
- *  - Loopt DOOR over nieuwe blocks heen (geen reset bij clean_jobs)
- *  - Version rolling AAN (65535 versies per extranonce)
+ *  EN_TEST_FORCE_INTERVAL = 0  -> gebruik ASIC-config (~248699 ms)
+ *                                 = alle 65535 versies per extranonce
  *
- *  Interval:
- *    0       = ASIC-config (248s per stap, ~1u45m per ronde, max hashrate)
- *    60000   = 60s per stap (~25 min per ronde, mooi compromis)
- *    30000   = 30s per stap (~12,5 min per ronde)
- *    10000   = 10s per stap (~4 min per ronde, snel testen)
+ *  Patroon: 4R -> 4L -> 5R -> 5L -> ... -> 16 (25 stappen)
+ *  Per stap: ~4 min 9 s (65 535 versies volledig doorlopen)
+ *  Per ronde: ~1 uur 44 min
+ *
+ *  Bij clean_jobs=true (nieuwe block):
+ *    -> ronde++, reset naar digit 4 RIGHT met nieuwe random waarde
  * ================================================================== */
 #define EN_TEST_MODE              1
-#define EN_TEST_FORCE_INTERVAL    60000
+#define EN_TEST_FORCE_INTERVAL    0
 
 #define EN_TEST_DIGITS_MIN         4
 #define EN_TEST_DIGITS_MAX         16
@@ -171,7 +169,6 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
     uint8_t step = (packet_midstates > 0) ? packet_midstates : 1;
 
-    /* Version rolling — altijd aan, ook in random modus */
     if (built && sw_mask != 0) {
         for (uint8_t i = 0; i < step; i++) {
             sched->active_asic_job.version = increment_bitmask(sched->active_asic_job.version, sw_mask);
@@ -181,7 +178,7 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
         int pop = __builtin_popcount(sw_mask);
         uint64_t max_versions = UINT64_C(1) << pop;
         if ((uint64_t)sched->sw_versions_rolled < max_versions) {
-            return;  /* nog niet alle versies gedaan */
+            return;
         }
 
         sched->sw_versions_rolled = 0;
@@ -190,7 +187,6 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
 
     if (miner_job_is_rollable(sched->current_work)) {
 #if EN_TEST_MODE
-        /* Random sequentie ipv +1 */
         en_test_advance(&sched->en_test);
         if (sched->en_test.exhausted) {
             sched->en_test.round++;
@@ -213,12 +209,12 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ============== BUILD MARKER v11 ============== */
+    /* ============== BUILD MARKER v12 ============== */
     ESP_LOGE(TAG, "");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "#                                             #");
-    ESP_LOGE(TAG, "#         B I T A X E   v 1 1                 #");
-    ESP_LOGE(TAG, "#    RANDOM EXTRANONCE - VASTE MODUS          #");
+    ESP_LOGE(TAG, "#         B I T A X E   v 1 2                 #");
+    ESP_LOGE(TAG, "#   ALLE 65535 VERSIES + RESET BIJ BLOCK      #");
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "#   Build: %s %s", __DATE__, __TIME__);
     ESP_LOGE(TAG, "#   EN_TEST_MODE           = %d", EN_TEST_MODE);
@@ -236,13 +232,13 @@ void create_jobs_task(void *pvParameters)
 #if EN_TEST_MODE
     int per_stage_ms = (EN_TEST_FORCE_INTERVAL > 0) ? EN_TEST_FORCE_INTERVAL : initial_interval_ms;
     int per_round_ms = per_stage_ms * 25;
-    ESP_LOGW(TAG, "=== RANDOM EXTRANONCE — VASTE MODUS ===");
+    ESP_LOGW(TAG, "=== RANDOM EXTRANONCE — ALLE 65535 VERSIES ===");
     ESP_LOGW(TAG, "  Patroon:    4R -> 4L -> 5R -> 5L -> ... -> 16");
-    ESP_LOGW(TAG, "  Per stap:   %d ms", per_stage_ms);
+    ESP_LOGW(TAG, "  Per stap:   %d ms (~%d sec, alle 65535 versies)", per_stage_ms, per_stage_ms/1000);
     ESP_LOGW(TAG, "  Per ronde:  %d ms (~%d min)", per_round_ms, per_round_ms / 60000);
-    ESP_LOGW(TAG, "  Loopt DOOR over nieuwe blocks (geen reset bij clean_jobs)");
+    ESP_LOGW(TAG, "  Reset bij:  clean_jobs=true (nieuwe block)");
     ESP_LOGW(TAG, "  Version rolling: AAN (65535 versies per extranonce)");
-    ESP_LOGW(TAG, "=======================================");
+    ESP_LOGW(TAG, "===============================================");
 #endif
 
     ESP_LOGI(TAG, "ASIC Ready!");
@@ -295,19 +291,14 @@ void create_jobs_task(void *pvParameters)
             sched.sw_versions_rolled = 0;
 
 #if EN_TEST_MODE
-            /* BELANGRIJK: ALLEEN bij eerste init resetten.
-             * Bij clean_jobs=true (nieuwe block) gewoon DOORGAAN met
-             * de bestaande sequentie — geen reset naar 4. */
-            if (!sched.en_test.initialized) {
-                sched.en_test.round = 1;
+            /* Reset bij clean_jobs=true (nieuwe block) of eerste init */
+            if (new_work->clean_jobs || !sched.en_test.initialized) {
+                sched.en_test.round++;
                 en_test_reset(&sched.en_test);
-                ESP_LOGI(TAG, "EN INIT ronde=1 start=0x%016" PRIx64,
-                         en_test_current(&sched.en_test));
-            } else {
-                ESP_LOGI(TAG, "EN vervolg (clean_jobs=%d) — huidige positie digit=%u %s behouden",
+                ESP_LOGI(TAG, "EN RESET (clean_jobs=%d) ronde=%u start=0x%016" PRIx64,
                          (int)new_work->clean_jobs,
-                         (unsigned)sched.en_test.digit_count,
-                         sched.en_test.left_aligned ? "LEFT" : "RIGHT");
+                         (unsigned)sched.en_test.round,
+                         en_test_current(&sched.en_test));
             }
             sched.extranonce_2 = en_test_current(&sched.en_test);
 #else
