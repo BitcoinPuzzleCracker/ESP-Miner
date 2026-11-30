@@ -20,20 +20,17 @@ static const char *TAG = "create_jobs_task";
 #define MIN_JOB_RUNTIME_MS 1000
 
 /* ================================================================== *
- *  RANDOM EXTRANONCE — ALLE 65535 VERSIES PER STAP
+ *  v13 — 1 random extranonce2, alle versions + alle nonces
  *
- *  EN_TEST_FORCE_INTERVAL = 0  -> gebruik ASIC-config (~248699 ms)
- *                                 = alle 65535 versies per extranonce
+ *  Per extranonce2:
+ *    - 20 seconden zoeken (14 TH/s → alle 65 535 versions × alle 2³² nonces)
+ *    - Daarna pas volgende extranonce2
  *
- *  Patroon: 4R -> 4L -> 5R -> 5L -> ... -> 16 (25 stappen)
- *  Per stap: ~4 min 9 s (65 535 versies volledig doorlopen)
- *  Per ronde: ~1 uur 44 min
- *
- *  Bij clean_jobs=true (nieuwe block):
- *    -> ronde++, reset naar digit 4 RIGHT met nieuwe random waarde
+ *  Sequentie: 4R → 4L → 5R → 5L → ... → 16
+ *  Reset bij clean_jobs=true (nieuwe block)
  * ================================================================== */
 #define EN_TEST_MODE              1
-#define EN_TEST_FORCE_INTERVAL    0
+#define EN_TEST_FORCE_INTERVAL    20000
 
 #define EN_TEST_DIGITS_MIN         4
 #define EN_TEST_DIGITS_MAX         16
@@ -119,6 +116,7 @@ typedef struct {
     uint32_t sw_versions_rolled;
     uint64_t last_send_time_us;
     uint64_t last_cycle_time_us;
+    uint64_t last_extranonce_change_us;
     bool current_work_sent;
     bool current_work_decoded;
     bool need_build;
@@ -161,32 +159,43 @@ static TickType_t compute_wait_ticks(const GlobalState *GLOBAL_STATE,
     return (remaining_ms > 0) ? pdMS_TO_TICKS((uint32_t)remaining_ms) : 0;
 }
 
-static void advance_work_cursor(job_scheduler_state_t *sched,
+static void advance_work_cursor(GlobalState *GLOBAL_STATE,
+                                job_scheduler_state_t *sched,
                                 uint32_t hw_version_mask,
                                 uint8_t packet_midstates,
                                 bool built)
 {
+    (void)packet_midstates;
+
     uint32_t sw_mask = sched->current_work->version_mask & ~hw_version_mask;
-    uint8_t step = (packet_midstates > 0) ? packet_midstates : 1;
 
     if (built && sw_mask != 0) {
-        for (uint8_t i = 0; i < step; i++) {
-            sched->active_asic_job.version = increment_bitmask(sched->active_asic_job.version, sw_mask);
-        }
-        sched->sw_versions_rolled += step;
+        sched->active_asic_job.version = increment_bitmask(sched->active_asic_job.version, sw_mask);
+        sched->sw_versions_rolled++;
 
         int pop = __builtin_popcount(sw_mask);
         uint64_t max_versions = UINT64_C(1) << pop;
         if ((uint64_t)sched->sw_versions_rolled < max_versions) {
             return;
         }
-
         sched->sw_versions_rolled = 0;
         sched->active_asic_job.version = sched->current_work->version;
     }
 
+    /* Tijdcheck: verhoog extranonce2 alleen als EN_TEST_FORCE_INTERVAL verstreken */
+    uint64_t now_us = esp_timer_get_time();
+
+    if (sched->last_extranonce_change_us == 0) {
+        sched->last_extranonce_change_us = now_us;
+        return;
+    }
+
+    uint64_t since_us = now_us - sched->last_extranonce_change_us;
+    if (since_us < (uint64_t)EN_TEST_FORCE_INTERVAL * 1000ULL) {
+        return;
+    }
+
     if (miner_job_is_rollable(sched->current_work)) {
-#if EN_TEST_MODE
         en_test_advance(&sched->en_test);
         if (sched->en_test.exhausted) {
             sched->en_test.round++;
@@ -196,10 +205,7 @@ static void advance_work_cursor(job_scheduler_state_t *sched,
         }
         sched->extranonce_2 = en_test_current(&sched->en_test);
         sched->need_build = true;
-#else
-        sched->extranonce_2++;
-        sched->need_build = true;
-#endif
+        sched->last_extranonce_change_us = now_us;
     } else if (built) {
         sched->exhausted = true;
     }
@@ -209,49 +215,31 @@ void create_jobs_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    /* ============== BUILD MARKER v12 ============== */
     ESP_LOGE(TAG, "");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "#                                             #");
-    ESP_LOGE(TAG, "#         B I T A X E   v 1 2                 #");
-    ESP_LOGE(TAG, "#   ALLE 65535 VERSIES + RESET BIJ BLOCK      #");
+    ESP_LOGE(TAG, "#         B I T A X E   v 1 3                 #");
+    ESP_LOGE(TAG, "#   1 EXTRANONCE2 = ALLE VERSIES + NONCES     #");
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "#   Build: %s %s", __DATE__, __TIME__);
-    ESP_LOGE(TAG, "#   EN_TEST_MODE           = %d", EN_TEST_MODE);
-    ESP_LOGE(TAG, "#   EN_TEST_FORCE_INTERVAL = %d", EN_TEST_FORCE_INTERVAL);
+    ESP_LOGE(TAG, "#   EN_TEST_FORCE_INTERVAL = %d ms", EN_TEST_FORCE_INTERVAL);
     ESP_LOGE(TAG, "#                                             #");
     ESP_LOGE(TAG, "###############################################");
     ESP_LOGE(TAG, "");
-    /* ============================================= */
 
     job_scheduler_state_t sched = { .need_build = true };
 
-    int initial_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, BIP320_VERSION_ROLLING_MASK);
-    ESP_LOGI(TAG, "ASIC Job Interval: %d ms", initial_interval_ms);
-
-#if EN_TEST_MODE
-    int per_stage_ms = (EN_TEST_FORCE_INTERVAL > 0) ? EN_TEST_FORCE_INTERVAL : initial_interval_ms;
-    int per_round_ms = per_stage_ms * 25;
-    ESP_LOGW(TAG, "=== RANDOM EXTRANONCE — ALLE 65535 VERSIES ===");
-    ESP_LOGW(TAG, "  Patroon:    4R -> 4L -> 5R -> 5L -> ... -> 16");
-    ESP_LOGW(TAG, "  Per stap:   %d ms (~%d sec, alle 65535 versies)", per_stage_ms, per_stage_ms/1000);
-    ESP_LOGW(TAG, "  Per ronde:  %d ms (~%d min)", per_round_ms, per_round_ms / 60000);
-    ESP_LOGW(TAG, "  Reset bij:  clean_jobs=true (nieuwe block)");
-    ESP_LOGW(TAG, "  Version rolling: AAN (65535 versies per extranonce)");
-    ESP_LOGW(TAG, "===============================================");
-#endif
+    ESP_LOGW(TAG, "=== RANDOM EXTRANONCE — VOLLEDIG UITLOPEN ===");
+    ESP_LOGW(TAG, "  1 extranonce2 = alle 65535 versions x alle 2^32 nonces");
+    ESP_LOGW(TAG, "  Op 14 TH/s = %d seconden per extranonce2", EN_TEST_FORCE_INTERVAL/1000);
+    ESP_LOGW(TAG, "  Sequentie: 4R -> 4L -> 5R -> 5L -> ... -> 16");
+    ESP_LOGW(TAG, "  Reset bij: clean_jobs=true (nieuwe block)");
+    ESP_LOGW(TAG, "=============================================");
 
     ESP_LOGI(TAG, "ASIC Ready!");
 
     while (1) {
-#if EN_TEST_FORCE_INTERVAL > 0
         int job_interval_ms = EN_TEST_FORCE_INTERVAL;
-#else
-        uint32_t active_mask = (sched.current_work != NULL)
-                               ? (sched.current_work_sent ? sched.current_work->version_mask : sched.current_version_mask)
-                               : BIP320_VERSION_ROLLING_MASK;
-        int job_interval_ms = (int)ASIC_get_asic_job_frequency_ms(GLOBAL_STATE, active_mask);
-#endif
 
         uint64_t wait_start_us = esp_timer_get_time();
         TickType_t wait_ticks = compute_wait_ticks(GLOBAL_STATE, &sched, job_interval_ms, wait_start_us);
@@ -279,9 +267,6 @@ void create_jobs_task(void *pvParameters)
             miner_job_t *new_work = POOL_resolve_notified_job(GLOBAL_STATE, slot_notify);
             if (!new_work) continue;
 
-            bool asic_working = (sched.current_work != NULL) && (sched.last_send_time_us != 0);
-            if (!asic_working) sched.last_send_time_us = 0;
-
             ESP_LOGI(TAG, "New Work Activated %s (type %d, clean=%d)",
                      new_work->job_id, new_work->type, (int)new_work->clean_jobs);
             sched.current_work = new_work;
@@ -290,28 +275,26 @@ void create_jobs_task(void *pvParameters)
             sched.current_work_decoded = false;
             sched.sw_versions_rolled = 0;
 
-#if EN_TEST_MODE
-            /* Reset bij clean_jobs=true (nieuwe block) of eerste init */
-            if (new_work->clean_jobs || !sched.en_test.initialized) {
+            if (!sched.en_test.initialized) {
+                sched.en_test.round = 1;
+                en_test_reset(&sched.en_test);
+                sched.last_extranonce_change_us = esp_timer_get_time();
+                sched.extranonce_2 = en_test_current(&sched.en_test);
+                ESP_LOGI(TAG, "EN INIT ronde=1 start=0x%016" PRIx64,
+                         sched.extranonce_2);
+                sched.need_build = true;
+            } else if (new_work->clean_jobs) {
                 sched.en_test.round++;
                 en_test_reset(&sched.en_test);
-                ESP_LOGI(TAG, "EN RESET (clean_jobs=%d) ronde=%u start=0x%016" PRIx64,
-                         (int)new_work->clean_jobs,
-                         (unsigned)sched.en_test.round,
-                         en_test_current(&sched.en_test));
+                sched.last_extranonce_change_us = esp_timer_get_time();
+                sched.extranonce_2 = en_test_current(&sched.en_test);
+                ESP_LOGI(TAG, "EN RESET (clean_jobs=1) ronde=%u start=0x%016" PRIx64,
+                         (unsigned)sched.en_test.round, sched.extranonce_2);
+                sched.need_build = true;
             }
-            sched.extranonce_2 = en_test_current(&sched.en_test);
-#else
-            sched.extranonce_2 = 0;
-#endif
-            sched.need_build = true;
-            sched.exhausted = false;
+            /* clean_jobs=false: geen actie, timer + advance_work_cursor regelen alles */
 
-            if (!new_work->clean_jobs && asic_working && job_interval_ms > 0) {
-                int throttle_ms = (job_interval_ms < MIN_JOB_RUNTIME_MS) ? job_interval_ms : MIN_JOB_RUNTIME_MS;
-                int64_t elapsed_ms = (int64_t)((esp_timer_get_time() - sched.last_send_time_us) / 1000ULL);
-                if (elapsed_ms < (int64_t)throttle_ms) continue;
-            }
+            sched.exhausted = false;
         } else {
             if (sched.current_work == NULL) {
                 sched.current_work_sent = false;
@@ -340,13 +323,11 @@ void create_jobs_task(void *pvParameters)
                 built = true;
                 sched.need_build = false;
 
-#if EN_TEST_MODE
                 ESP_LOGI(TAG, "EN [ronde %u] digits=%2u %-5s extranonce2=0x%016" PRIx64,
                          (unsigned)sched.en_test.round,
                          (unsigned)sched.en_test.digit_count,
                          sched.en_test.left_aligned ? "LEFT" : "RIGHT",
                          sched.extranonce_2);
-#endif
             } else {
                 ESP_LOGE(TAG, "Failed to build ASIC job");
             }
@@ -371,7 +352,7 @@ void create_jobs_task(void *pvParameters)
 
         if (GLOBAL_STATE->ASIC_initalized) {
             sched.current_work_sent = true;
-            advance_work_cursor(&sched,
+            advance_work_cursor(GLOBAL_STATE, &sched,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.hw_version_mask,
                                 GLOBAL_STATE->DEVICE_CONFIG.family.asic.packet_midstates,
                                 built);
